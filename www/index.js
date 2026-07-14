@@ -6,29 +6,38 @@
 const $ = id => document.getElementById(id);
 
 // ── State ───────────────────────────────────────
-let users = [], me = new XChatUser(), ws = null, nick = '', pwd = '', roomKey = null,
+let users = [], me = new XChatUser(), ws = null, nick = '', nickPending = null, pwd = '', roomKey = null,
     pfiles = [], rcnt = 0, unread = 0, hidden = false, scrolled = false,
     soundOn = true, userColors = {}, connTimes = {}, typingTimers = {},
     typingThrottle = null, editingMsg = null, pendingRoom = null, connecting = false,
-    cancelXfer = false;
+    cancelXfer = false, pageAlive = true;
 window._msgId = 0;
+
+// ── Secure Context 检测 ─────────────────────────
+const hasCrypto = !!crypto.subtle;
 
 // ── AES-256-GCM ─────────────────────────────────
 const ENC = { name: 'AES-GCM', length: 256 };
-const ab2b64 = buf => btoa(String.fromCharCode(...new Uint8Array(buf)));
+const ab2b64 = buf => { const u = new Uint8Array(buf); let r = ''; for (let i = 0; i < u.length; i++) r += String.fromCharCode(u[i]); return btoa(r); };
 const b642ab = s => { const b = atob(s), r = new Uint8Array(b.length); for (let i = 0; i < b.length; i++) r[i] = b.charCodeAt(i); return r.buffer; };
 async function deriveKey(pw, room) {
+  if (!hasCrypto) return null;
   const km = await crypto.subtle.importKey('raw', new TextEncoder().encode(pw), 'PBKDF2', false, ['deriveKey']);
   return crypto.subtle.deriveKey({ name: 'PBKDF2', salt: new TextEncoder().encode('x-relay:' + room), iterations: 100000, hash: 'SHA-256' }, km, ENC, false, ['encrypt', 'decrypt']);
 }
-async function encrypt(t) { if (!roomKey) return t; const iv = crypto.getRandomValues(new Uint8Array(12)), ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, roomKey, new TextEncoder().encode(t)); return JSON.stringify({ v: 1, iv: ab2b64(iv), ct: ab2b64(ct) }); }
-async function decrypt(p) { if (!roomKey) return p; try { const { iv, ct } = JSON.parse(p); return new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b642ab(iv) }, roomKey, b642ab(ct))); } catch (_) { return '['+t('encryptionFailed')+']'; } }
+async function encrypt(t) { if (!roomKey || !hasCrypto) return t; const iv = crypto.getRandomValues(new Uint8Array(12)), ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, roomKey, new TextEncoder().encode(t)); return JSON.stringify({ v: 1, iv: ab2b64(iv), ct: ab2b64(ct) }); }
+async function decrypt(p) { if (!roomKey || !hasCrypto) return p; try { const { iv, ct } = JSON.parse(p); return new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b642ab(iv) }, roomKey, b642ab(ct))); } catch (_) { return '['+t('encryptionFailed')+']'; } }
 
 // ── SHA-256 + HMAC ──────────────────────────────
-async function sha256(s) { const h = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s)); return [...new Uint8Array(h)].map(b => b.toString(16).padStart(2, '0')).join(''); }
-async function hmac256(data, key) { const k = await crypto.subtle.importKey('raw', new TextEncoder().encode(key), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']); const sig = await crypto.subtle.sign('HMAC', k, new TextEncoder().encode(data)); return [...new Uint8Array(sig)].map(b => b.toString(16).padStart(2, '0')).join(''); }
+async function sha256(s) { if (!hasCrypto) return s; const h = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s)); return [...new Uint8Array(h)].map(b => b.toString(16).padStart(2, '0')).join(''); }
+async function hmac256(data, key) { if (!hasCrypto) return data; const k = await crypto.subtle.importKey('raw', new TextEncoder().encode(key), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']); const sig = await crypto.subtle.sign('HMAC', k, new TextEncoder().encode(data)); return [...new Uint8Array(sig)].map(b => b.toString(16).padStart(2, '0')).join(''); }
 
 // ── Helpers ─────────────────────────────────────
+const speedStr = (bytes, ms) => {
+  if (ms < 1) ms = 1;
+  const bps = bytes / ms * 1000;
+  return bps > 1048576 ? (bps / 1048576).toFixed(1) + ' MB/s' : (bps / 1024).toFixed(1) + ' KB/s';
+};
 const COLORS = ['#e57373', '#f06292', '#ba68c8', '#7986cb', '#64b5f6', '#4fc3f7', '#4dd0e1', '#4db6ac', '#81c784', '#aed581', '#ffb74d', '#ff8a65', '#a1887f', '#90a4ae'];
 const ucolor = uid => { if (!userColors[uid]) userColors[uid] = COLORS[Object.keys(userColors).length % COLORS.length]; return userColors[uid]; };
 const p2 = n => String(n).padStart(2, '0');
@@ -109,19 +118,21 @@ function maybeDateSep(ts) {
   if (label !== _lastDate) { _lastDate = label; const d = document.createElement('div'); d.className = 'date-sep'; d.textContent = label; $('msgs').appendChild(d); }
 }
 
-function addMsg(uid, text, ts, msgId, nobroadcast) {
+function addMsg(uid, text, ts, msgId, nobroadcast, reply) {
   if (!text) return;
   if (!msgId) msgId = ++window._msgId;
   if (ts == null) ts = Date.now();
   maybeDateSep(ts);
-  const el = document.createElement('div'); el.className = 'msg';
-  el.dataset.mid = msgId; el.dataset.uid = uid; el.dataset.text = text; el.dataset.ts = ts;
   const u = users.find(x => x.id === uid), name = uid === 'system' ? (lang === 'zh-CN' ? '系统' : 'System') : (u?.nickname || uid),
         sys = uid === 'system', mine = uid === me.id && !sys;
+  const el = document.createElement('div'); el.className = 'msg' + (mine ? ' mine' : '');
+  el.dataset.mid = msgId; el.dataset.uid = uid; el.dataset.text = text; el.dataset.ts = ts;
   const html = sys ? esc(text) : md2html(text);
+  const quote = reply && reply.replyName && reply.replyText ? `<div class="reply-indent"><span class="reply-indent-name">${esc(reply.replyName)}</span>${esc(reply.replyText.length > 80 ? reply.replyText.slice(0, 80) + '…' : reply.replyText)}</div>` : '';
   el.innerHTML = `<div class="msg-avatar" style="background:${ucolor(uid)}">${(name[0] || '?').toUpperCase()}</div>
     <div class="msg-body-wrap">
-      <div class="msg-head"><span class="msg-author${sys ? ' sys' : ''}">${mine ? '(' + (lang === 'zh-CN' ? '我' : 'me') + ')' : ''}${esc(name)}</span><span class="msg-time" title="${new Date(Number(ts)).toLocaleString()}">${tfmt(ts)}</span></div>
+      <div class="msg-head">${!mine && !sys ? `<span class="msg-author">${esc(name)}</span>` : ''}<span class="msg-time" title="${new Date(Number(ts)).toLocaleString()}">${tfmt(ts)}</span></div>
+      ${quote}
       <div class="msg-text">${html}</div>
       <div class="msg-actions">${!sys ? `<button class="msg-act" data-act="reply" title="${t('reply')}">↩️</button><button class="msg-act" data-act="copy" title="${t('copy')}">📋</button>${mine ? `<button class="msg-act" data-act="edit" title="${t('edit')}">✏️</button><button class="msg-act danger" data-act="delete" title="${t('msgDelete')}">🗑️</button>` : ''}` : ''}</div>
     </div>`;
@@ -146,15 +157,16 @@ function cancelReply() { const q = $('replyQuote'); if (q) q.remove(); }
 
 // Update reply button handler
 function addFileMsg(uid, file, ts, nobroadcast) {
-  const msgId = ++window._msgId; if (ts == null) ts = Date.now();
-  const el = document.createElement('div'); el.className = 'msg';
+  const msgId = -++window._msgId; if (ts == null) ts = Date.now();
+  const u = users.find(x => x.id === uid), name = u?.nickname || uid, mine = uid === me.id;
+  const isImg = file.url && /\.(jpg|jpeg|png|gif|webp)$/i.test(file.name), icon = ficon(file.name);
+  const el = document.createElement('div'); el.className = 'msg' + (mine ? ' mine' : '');
   el.dataset.mid = msgId; el.dataset.uid = uid; el.dataset.type = 'file'; el.dataset.ts = ts;
-  const u = users.find(x => x.id === uid), name = u?.nickname || uid, mine = uid === me.id,
-        isImg = file.url && /\.(jpg|jpeg|png|gif|webp)$/i.test(file.name), icon = ficon(file.name);
   let body = isImg ? `<img class="msg-file-img" src="${file.url}" alt="${esc(file.name)}" onclick="window.open(this.src)">`
     : `<a class="msg-file-card" href="${file.url || '#'}" ${file.url ? `download="${esc(file.name)}"` : ''}><span class="msg-file-icon">${icon}</span><div class="msg-file-info"><div class="msg-file-name">${esc(file.name)}</div>${file.size ? `<div class="msg-file-size">${fsiz(file.size)}</div>` : ''}</div></a>`;
   el.innerHTML = `<div class="msg-avatar" style="background:${ucolor(uid)}">${(name[0] || '?').toUpperCase()}</div>
-    <div class="msg-body-wrap"><div class="msg-head"><span class="msg-author">${mine ? '(' + (lang === 'zh-CN' ? '我' : 'me') + ')' : ''}${esc(name)}</span><span class="msg-time" title="${new Date(ts).toLocaleString()}">${tfmt(ts)}</span></div><div>${body}</div></div>`;
+    <div class="msg-body-wrap"><div class="msg-head">${!mine ? `<span class="msg-author">${esc(name)}</span>` : ''}<span class="msg-time" title="${new Date(ts).toLocaleString()}">${tfmt(ts)}</span></div><div>${body}</div></div>`;
+  if (file.url?.startsWith('blob:')) el.dataset.url = file.url;
   $('msgs').appendChild(el); scrollBottom();
   if (!nobroadcast && !mine) { beep(); unreadInc(); }
 }
@@ -197,11 +209,20 @@ function deleteMsgInline(el, uid, mid) {
 }
 
 // ── User list ───────────────────────────────────
+function dur(ms) {
+  const s = Math.floor(ms / 1000);
+  if (s < 60) return s + 's';
+  const m = Math.floor(s / 60);
+  if (m < 60) return m + 'm';
+  return Math.floor(m / 60) + 'h ' + (m % 60) + 'm';
+}
 function renderUsers() {
   $('sidebarTitle').textContent = t('online') + ' (' + users.length + ')';
+  const now = Date.now();
   $('userList').innerHTML = users.map(u => {
     const on = u.isMe || u.isConnected(), lat = u.latency ? u.latency + 'ms' : '';
-    return `<li><div class="user-row"><div class="user-dot ${on ? 'on' : 'off'}"></div><div class="msg-avatar" style="background:${ucolor(u.id)};width:28px;height:28px;font-size:12px">${(u.nickname || u.id)[0]?.toUpperCase() || '?'}</div><div class="user-info"><div class="user-name">${esc(u.nickname || u.id)}${u.isMe ? ' (' + (lang === 'zh-CN' ? '我' : 'me') + ')' : ''}</div>${u.device ? `<div class="user-device">${esc(u.device)}</div>` : ''}</div>${lat ? `<div class="user-latency">${lat}</div>` : ''}</div></li>`;
+    const online = connTimes[u.id] ? dur(now - connTimes[u.id]) : '';
+    return `<li><div class="user-row"><div class="user-dot ${on ? 'on' : 'off'}"></div><div class="msg-avatar" style="background:${ucolor(u.id)};width:28px;height:28px;font-size:12px">${(u.nickname || u.id)[0]?.toUpperCase() || '?'}</div><div class="user-info"><div class="user-name">${esc(u.nickname || u.id)}${u.isMe ? ' (' + (lang === 'zh-CN' ? '我' : 'me') + ')' : ''}</div>${u.device ? `<div class="user-device">${esc(u.device)}</div>` : ''}${online ? `<div class="user-online">${online}</div>` : ''}</div>${lat ? `<div class="user-latency">${lat}</div>` : ''}</div></li>`;
   }).join('');
 }
 
@@ -214,9 +235,10 @@ function refreshUsers(data) {
     return x;
   });
   const gone = users.filter(u => !next.find(n => n.id === u.id));
-  gone.forEach(u => { u.closeConnection(); if (!u.isMe && connTimes[u.id]) snack(esc(u.nickname || u.id) + ' '+t('userLeft')); });
+  gone.forEach(u => { u.closeConnection(); if (!u.isMe && connTimes[u.id]) { snack(esc(u.nickname || u.id) + ' '+t('userLeft')); delete connTimes[u.id]; } clearTimeout(typingTimers[u.id]); delete typingTimers[u.id]; delete userColors[u.id]; });
   const joined = next.filter(n => !users.find(o => o.id === n.id) && !n.isMe);
   joined.forEach(n => { connTimes[n.id] = Date.now(); snack(esc(n.nickname || n.id) + ' '+t('userJoined')); });
+  next.forEach(n => { if (!connTimes[n.id]) connTimes[n.id] = Date.now(); });
   users = next;
   users.forEach(u => {
     if (u.isMe) return;
@@ -242,7 +264,8 @@ function connect() {
   const url = `${proto}://${host}/ws/${room}${pwd ? '/' + pwd.substring(0,8) + '...' : ''}`;
   console.log('[ws] connecting to:', url, 'hasPwd:', !!pwd);
   ws = new WebSocket(`${proto}://${host}/ws/${room}${pwd ? '/' + pwd : ''}`);
-  ws.onopen = () => { connecting = false; rcnt = 0; $('roomMeta').textContent = t('connected'); if (nick) ws.send(JSON.stringify({ uid: me.id, targetId: me.id, type: '9004', data: { nickname: nick } })); };
+  const connTimeout = setTimeout(() => { connecting = false; if (ws) { ws.onclose = null; ws.close(); } $('roomMeta').textContent = t('reconnecting'); setTimeout(() => { if (pageAlive) connect(); }, 3000); }, 10000);
+  ws.onopen = () => { clearTimeout(connTimeout); connecting = false; rcnt = 0; $('roomMeta').textContent = t('connected'); nickPending = nick; };
   ws.onmessage = async e => {
     let type, data; try { ({ type, data } = JSON.parse(e.data)); } catch (_) { return; }
 
@@ -257,13 +280,13 @@ function connect() {
     if (type === '1007') { const u = users.find(x => x.id === data.id); if (u) { u.nickname = data.nickname; renderUsers(); } return; }
     if (type === '1008') { const u = users.find(x => x.id === data.id); if (u) { u.device = data.device; renderUsers(); } return; }
     if (type === '1009') { showTyping(data.id, data.typing); return; }
-    if (type === '1010') { data.text = await decrypt(data.text); addMsg(data.uid, data.text, data.ts, data.msgId); return; }
-    if (type === '1011') { for (const m of data) { m.text = await decrypt(m.text); addMsg(m.uid, m.text, m.ts, m.msgId, true); } return; }
+    if (type === '1010') { data.text = await decrypt(data.text); addMsg(data.uid, data.text, data.ts, data.msgId, false, data.reply); return; }
+    if (type === '1011') { for (const m of data) { m.text = await decrypt(m.text); addMsg(m.uid, m.text, m.ts, m.msgId, true, m.reply); } return; }
     if (type === '1012') { const el = $('msgs').querySelector(`[data-mid="${data.msgId}"]`); if (el) { el.querySelector('.msg-text').innerHTML = md2html(await decrypt(data.text)); el.dataset.text = await decrypt(data.text); } return; }
     if (type === '1013') { const el = $('msgs').querySelector(`[data-mid="${data.msgId}"]`); if (el) el.querySelector('.msg-text').innerHTML = '<span class="msg-deleted">'+t('messageDeleted')+'</span>'; return; }
-    if (type === '1014') { $('msgs').innerHTML = ''; _lastDate = ''; snack(t('chatCleared')); return; }
+    if (type === '1014') { revokeBlobURLs(); $('msgs').innerHTML = ''; _lastDate = ''; snack(t('chatCleared')); return; }
   };
-  ws.onclose = () => { if (connecting) return; $('roomMeta').textContent = t('reconnecting'); setTimeout(() => connect(), Math.min(1000 * Math.pow(2, rcnt), 30000)); rcnt++; };
+   ws.onclose = () => { if (connecting || !pageAlive) return; $('roomMeta').textContent = t('reconnecting'); setTimeout(() => { if (pageAlive) connect(); }, Math.min(1000 * Math.pow(2, rcnt), 30000)); rcnt++; };
   ws.onerror = () => { try { ws.close(); } catch (_) {} };
 }
 
@@ -280,23 +303,30 @@ function handleREG(data) {
   // Unknown room
   if (!data.roomId) {
     connecting = true;
-    if (pendingRoom) { addMsg('system', '' + t('roomNotFound') + ''); setTimeout(() => location.href = '/', 2000); }
+    const curRoom = location.pathname.replace(/^\//, '').split('/')[0];
+    if (pendingRoom || (curRoom && curRoom !== 'chat')) { addMsg('system', '' + t('roomNotFound') + ''); setTimeout(() => location.href = '/', 2000); }
     else { $('main').style.display = ''; $('sidebar').style.display = ''; }
     return;
   }
   // Success
   me.id = data.id; me.roomId = data.roomId;
+  connTimes[me.id] = Date.now();
   $('main').style.display = ''; $('sidebar').style.display = '';
   if (data.turns?.length) {
     const existing = new Set(window.xrelay_config.iceServers.filter(s => s.urls).flatMap(s => [].concat(s.urls)));
     data.turns.forEach(t => { const urls = [].concat(t.urls || []); if (!urls.some(u => existing.has(u))) window.xrelay_config.iceServers.push(t); });
   }
+  if (nickPending && ws?.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({ uid: me.id, targetId: me.id, type: '9004', data: { nickname: nickPending } }));
+    nickPending = null;
+  }
   ws.send(JSON.stringify({ uid: me.id, targetId: me.id, type: '9005', data: { device: dev() } }));
-  $('roomName').textContent = data.roomName || data.roomId || 'X-Relay' + t('publicChannel');
-  $('roomMeta').textContent = data.roomId ? (data.turns?.length ? t('connected') + ' · ' + t('encrypted') : t('connected')) : t('publicChannel');
-  $('btnShare').style.display = data.roomId ? '' : 'none';
-  $('btnDeleteRoom').style.display = data.roomId ? '' : 'none';
-  $('btnClearMsgs').style.display = data.roomId ? 'none' : '';
+  const isPub = data.roomId === 'internal';
+  $('roomName').textContent = isPub ? t('publicChannel') : (data.roomName || data.roomId);
+  $('roomMeta').textContent = isPub ? t('public') : (data.turns?.length ? t('connected') + ' · ' + t('encrypted') : t('connected'));
+  $('btnShare').style.display = isPub ? 'none' : '';
+  $('btnDeleteRoom').style.display = isPub ? 'none' : '';
+  $('btnClearMsgs').style.display = isPub ? '' : 'none';
 }
 
 // ── WebRTC ──────────────────────────────────────
@@ -328,7 +358,7 @@ function showTyping(uid, is) {
 
 // ── Emoji shortcuts ─────────────────────────────
 const EMOJI = { ':)':'😊', ':D':'😄', ':P':'😛', ';)':'😉', ':<':'😢', ':O':'😮', ':|':'😐', ':/':'😕', '<3':'❤️', ':+1:':'👍', ':-1:':'👎', ':ok:':'👌', ':fire:':'🔥', ':100:':'💯', ':tada:':'🎉', ':eyes:':'👀', ':rocket:':'🚀', ':check:':'✅', ':x:':'❌' };
-function emojiReplace(t) { return t.replace(/(:\+1:|:-1:|:ok:|:fire:|:100:|:tada:|:eyes:|:rocket:|:check:|:x:|:\)|:D|:P|;\)|:<|:O|:\||:\/|<3)/g, m => EMOJI[m] || m); }
+function emojiReplace(t) { return t.replace(/(^|[\s,;.!?])(:\+1:|:-1:|:ok:|:fire:|:100:|:tada:|:eyes:|:rocket:|:check:|:x:|:\)|:D|:P|;\)|:<|:O|:\||:\/|<3)(?=[\s,;.!?]|$)/g, (_, pre, code) => pre + (EMOJI[code] || code)); }
 
 // ── Send message ────────────────────────────────
 async function sendMsg() {
@@ -339,11 +369,23 @@ async function sendMsg() {
   if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ uid: me.id, targetId: me.id, type: '9007', data: { text: await encrypt(txt), reply: replyData } }));
   $('msgInput').value = ''; $('msgInput').style.height = 'auto'; cancelReply();
 }
+$('msgInput').onfocus = function () {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  clearTimeout(typingThrottle); typingThrottle = null;
+  ws.send(JSON.stringify({ uid: me.id, targetId: me.id, type: '9006', data: { typing: true } }));
+};
+$('msgInput').onblur = function () {
+  clearTimeout(typingThrottle); typingThrottle = null;
+  if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ uid: me.id, targetId: me.id, type: '9006', data: { typing: false } }));
+};
 $('msgInput').oninput = function () {
   this.style.height = 'auto'; this.style.height = Math.min(this.scrollHeight, 120) + 'px';
-  if (!ws || ws.readyState !== WebSocket.OPEN || typingThrottle) return;
-  typingThrottle = setTimeout(() => { typingThrottle = null; }, 800);
-  ws.send(JSON.stringify({ uid: me.id, targetId: me.id, type: '9006', data: { typing: true } }));
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  clearTimeout(typingThrottle);
+  typingThrottle = setTimeout(() => {
+    typingThrottle = null;
+    if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ uid: me.id, targetId: me.id, type: '9006', data: { typing: false } }));
+  }, 3000);
 };
 $('msgInput').onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendMsg(); } };
 
@@ -374,8 +416,8 @@ function showSendDlg(others) {
   $('sendUserList').innerHTML = others.map(u => `<label style="display:flex;align-items:center;gap:8px;padding:8px 10px;margin:2px 0;border-radius:8px;cursor:pointer"><input type="checkbox" value="${u.id}" style="accent-color:var(--md-sys-color-primary)"><span>${esc(u.nickname || u.id)}</span></label>`).join('');
   $('sendProgress').style.display = 'none'; show('sendDlg');
 }
-$('btnCancelSend').onclick = () => { cancelXfer = true; hide('sendDlg'); pfiles = []; };
-$('btnCancelXfer').onclick = () => { cancelXfer = true; };
+$('btnCancelSend').onclick = () => { cancelXfer = true; users.forEach(u => { if (!u.isMe) u.cancelTransfer(); }); hide('sendDlg'); pfiles = []; };
+$('btnCancelXfer').onclick = () => { cancelXfer = true; users.forEach(u => { if (!u.isMe) u.cancelTransfer(); }); };
 $('btnConfirmSend').onclick = async () => {
   const sel = [...$('sendUserList').querySelectorAll('input:checked')].map(cb => users.find(u => u.id === cb.value));
   if (!sel.length || !pfiles.length) return;
@@ -383,13 +425,15 @@ $('btnConfirmSend').onclick = async () => {
   const allSize = pfiles.reduce((s, f) => s + f.size, 0); let done = 0, start = Date.now();
   for (const u of sel) { for (const f of pfiles) {
     if (cancelXfer) break;
-    await u.sendFile({ name: f.name, size: f.size }, f, (sent, total) => {
-      $('progFill').style.width = ((done + sent) / (allSize * sel.length) * 100) + '%';
-      $('progLabel').textContent = esc(u.nickname || u.id) + ' ' + ((done + sent) / (Date.now() - start) * 1000 > 1048576 ? ((done + sent) / (Date.now() - start) * 1000 / 1048576).toFixed(1) + ' MB/s' : ((done + sent) / (Date.now() - start) * 1000 / 1024).toFixed(1) + ' KB/s');
-    });
-    done += f.size;
+    try {
+      await u.sendFile({ name: f.name, size: f.size }, f, (sent, total) => {
+        $('progFill').style.width = ((done + sent) / (allSize * sel.length) * 100) + '%';
+        $('progLabel').textContent = esc(u.nickname || u.id) + ' ' + speedStr(done + sent, Date.now() - start);
+      });
+      done += f.size;
+    } catch (e) { console.error('sendFile error:', e); cancelXfer = true; snack(t('sendFile') + ' ' + t('error')); break; }
   } if (cancelXfer) break; }
-  if (!cancelXfer) addMsg(me.id, t('fileSent') + ' ' + pfiles.map(f => f.name).join(', '));
+  if (!cancelXfer) pfiles.forEach(f => addFileMsg(me.id, { name: f.name, size: f.size, url: null }));
   hide('sendDlg'); $('btnConfirmSend').disabled = false; $('progFill').style.width = '0'; pfiles = [];
 };
 async function sendToOne(u, files) {
@@ -397,13 +441,15 @@ async function sendToOne(u, files) {
   const allSize = files.reduce((s, f) => s + f.size, 0); let done = 0, start = Date.now();
   for (const f of files) {
     if (cancelXfer) break;
-    await u.sendFile({ name: f.name, size: f.size }, f, (sent, total) => {
-      $('progFill').style.width = ((done + sent) / allSize * 100) + '%';
-      $('progLabel').textContent = esc(u.nickname || u.id) + ' ' + ((done + sent) / (Date.now() - start) * 1000 > 1048576 ? ((done + sent) / (Date.now() - start) * 1000 / 1048576).toFixed(1) + ' MB/s' : ((done + sent) / (Date.now() - start) * 1000 / 1024).toFixed(1) + ' KB/s');
-    });
-    done += f.size;
+    try {
+      await u.sendFile({ name: f.name, size: f.size }, f, (sent, total) => {
+        $('progFill').style.width = ((done + sent) / allSize * 100) + '%';
+        $('progLabel').textContent = esc(u.nickname || u.id) + ' ' + speedStr(done + sent, Date.now() - start);
+      });
+      done += f.size;
+    } catch (e) { console.error('sendFile error:', e); cancelXfer = true; snack(t('sendFile') + ' ' + t('error')); break; }
   }
-  if (!cancelXfer) addMsg(me.id, t('fileSent') + ' ' + files.map(f => f.name).join(', '));
+  if (!cancelXfer) files.forEach(f => addFileMsg(me.id, { name: f.name, size: f.size, url: null }));
   hide('sendDlg'); $('btnConfirmSend').style.display = ''; $('progFill').style.width = '0';
 }
 
@@ -432,7 +478,7 @@ function showNickDlg() { show('nickDlg'); $('nickInput').value = nick; $('nickIn
 $('btnCancelNick').onclick = () => hide('nickDlg');
 $('btnSaveNick').onclick = () => {
   const v = $('nickInput').value.trim(); if (!v) return; nick = v;
-  document.cookie = 'nickname=' + encodeURIComponent(nick) + ';path=/;max-age=31536000';
+  document.cookie = 'nickname=' + encodeURIComponent(nick) + ';path=/;max-age=31536000;SameSite=Lax';
   hide('nickDlg');
   const u = users.find(x => x.id === me.id); if (u) { u.nickname = nick; renderUsers(); }
   if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ uid: me.id, targetId: me.id, type: '9004', data: { nickname: nick } }));
@@ -460,36 +506,81 @@ async function doDeleteRoom() {
 }
 
 // Theme & sound
-function toggleTheme() { document.body.classList.toggle('light'); localStorage.setItem('theme', document.body.classList.contains('light') ? 'light' : 'dark'); }
+function toggleTheme() { document.body.classList.toggle('light'); try { localStorage.setItem('theme', document.body.classList.contains('light') ? 'light' : 'dark'); } catch (_) {} }
 function toggleSound() { soundOn = !soundOn; $('btnSound').classList.toggle('active', !soundOn); snack(soundOn ? t('soundOn') : t('soundOff')); }
 
 // ── Init ────────────────────────────────────────
 function init() {
   if (!window.RTCPeerConnection && !window.webkitRTCPeerConnection) { addMsg('system', t('noWebRTC')); return; }
-  const t = localStorage.getItem('theme'); if (t === 'light') document.body.classList.add('light');
-  else if (!t && matchMedia('(prefers-color-scheme:light)').matches) document.body.classList.add('light');
+  if (!hasCrypto) addMsg('system', '⚠️ ' + t('encryptionFailed') + ' — ' + (lang === 'zh-CN' ? '需 HTTPS 或 localhost' : 'HTTPS or localhost required'));
+  let theme; try { theme = localStorage.getItem('theme'); } catch (_) {}
+  if (theme === 'light') document.body.classList.add('light');
+  else if (!theme && matchMedia('(prefers-color-scheme:light)').matches) document.body.classList.add('light');
   const m = document.cookie.match(/nickname=([^;]+)/); if (m) nick = decodeURIComponent(m[1]);
 
-  // Apply i18n to static elements
+  // i18n
+  document.documentElement.lang = lang;
   $('msgInput').placeholder = t('inputPlaceholder');
   $('searchInput').placeholder = t('searchPlaceholder');
-  $('btnFile').title = t('sendFile');
-  $('btnSend').title = t('send');
+  $('btnHome').title = t('backToLobby');
+  $('btnShare').title = t('shareRoomBtn');
+  $('btnDeleteRoom').title = t('deleteRoomBtn');
   $('btnSearch').title = t('searchBtn');
   $('btnSound').title = t('soundBtn');
+  $('btnEmoji').title = t('emoji');
+  $('btnFile').title = t('sendFile');
+  $('btnSend').title = t('send');
+  $('btnTheme').title = t('theme');
+  $('btnNick').title = t('nickname');
+  $('btnClear').title = t('clearMsgs');
+  $('btnExport').title = t('exportChat');
+  $('btnClearMsgs').title = t('clearMsgs');
+  $('scrollFab').title = t('scrollBottom');
+  $('btnUsersMob').title = t('users');
+  $('btnFileMob').title = t('sendFile');
+  $('btnRoom').title = t('room');
+  $('btnExportMob').title = t('exportChat');
+  $('sendDlgTitle').textContent = t('sendFileTitle');
+  $('btnCancelSend').textContent = t('cancel');
+  $('btnConfirmSend').textContent = t('send');
+  $('btnCancelXfer').textContent = t('cancelTransfer');
+  let el;
+  el = document.querySelector('#nickDlg h3'); if(el) el.textContent = t('nickname');
+  $('nickInput').placeholder = t('nicknamePlaceholder');
+  $('btnCancelNick').textContent = t('cancel');
+  $('btnSaveNick').textContent = t('save');
+  el = document.querySelector('#pwdDlg h3'); if(el) el.textContent = t('roomPasswordTitle');
+  $('pwdInput').placeholder = t('roomPasswordPlaceholder2');
+  $('btnSubmitPwd').textContent = t('enterRoom');
+  el = document.querySelector('#roomManageDlg h3'); if(el) el.textContent = t('room');
+  $('lblShareLink').textContent = t('shareLink');
+  $('btnCopyLink').textContent = t('copy');
+  $('btnDelRoomAct').textContent = t('deleteRoom');
+  $('btnCloseRoom').textContent = t('close');
+  el = document.querySelector('#deleteRoomDlg h3'); if(el) el.textContent = t('deleteRoom');
+  $('delRoomWarn').textContent = t('deleteRoomWarning');
+  $('delRoomPwdInput').placeholder = t('deletePwdPlaceholder');
+  $('btnCancelDelRoom').textContent = t('cancel');
+  $('btnConfirmDelRoom').textContent = t('confirm');
 
   const room = location.pathname.replace(/^\//, '').split('/')[0];
   if (room && room !== 'chat') {
     pendingRoom = room;
     $('main').style.display = 'none'; $('sidebar').style.display = 'none';
     connect();
-    return;
+  } else {
+    start();
   }
-  start();
+  setInterval(renderUsers, 2000);
+  setInterval(() => {
+    if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: '9999' }));
+    users.forEach(u => { if (!u.isMe) u.measureLatency(); });
+  }, 10000);
 }
 
 async function submitPwd() {
   const v = $('pwdInput').value; if (!v) return;
+  if (!hasCrypto) { snack(t('encryptionFailed') + ' — ' + (lang === 'zh-CN' ? '需 HTTPS 或 localhost' : 'HTTPS or localhost required')); return; }
   const room = pendingRoom || location.pathname.replace(/^\//, '').split('/')[0];
   try {
     const sha = await sha256(v);
@@ -507,10 +598,6 @@ async function submitPwd() {
 
 function start() {
   connect();
-  setInterval(() => {
-    if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: '9999' }));
-    users.forEach(u => { if (!u.isMe) u.measureLatency(); });
-  }, 10000);
   if ('Notification' in window && Notification.permission === 'default') Notification.requestPermission();
 }
 
@@ -520,7 +607,10 @@ $('btnFile').onclick = $('btnFileMob').onclick = () => { const i = document.crea
 $('btnSend').onclick = sendMsg;
 $('btnTheme').onclick = toggleTheme;
 $('btnSound').onclick = toggleSound;
-$('btnClear').onclick = () => { if (confirm(t('clearConfirm'))) { $('msgs').innerHTML = ''; _lastDate = ''; snack(t('cleared')); } };
+function revokeBlobURLs() {
+  $('msgs').querySelectorAll('[data-url]').forEach(el => { const url = el.dataset.url; if (url?.startsWith('blob:')) URL.revokeObjectURL(url); });
+}
+$('btnClear').onclick = () => { if (confirm(t('clearConfirm'))) { revokeBlobURLs(); $('msgs').innerHTML = ''; _lastDate = ''; snack(t('cleared')); } };
 $('btnExport').onclick = $('btnExportMob').onclick = exportChat;
 $('btnClearMsgs').onclick = async () => { if (!confirm(t('clearAllConfirm'))) return; try { await fetch('/api/rooms/internal/clear', { method: 'POST' }); } catch (_) { snack(t('clearAllFailed')); } };
 $('btnRoom').onclick = showRoomDlg;
@@ -531,15 +621,18 @@ $('mobileBackdrop').onclick = () => document.body.classList.remove('show-sidebar
 $('btnSearch').onclick = openSearch;
 
 document.addEventListener('keydown', e => {
-  if (e.key === 'Escape') { hide('searchDlg'); hide('roomManageDlg'); hide('deleteRoomDlg'); if (editingMsg) cancelEdit(); }
+  if (e.key === 'Escape') { hide('searchDlg'); hide('roomManageDlg'); hide('deleteRoomDlg'); hide('pwdDlg'); hide('nickDlg'); hide('sendDlg'); if (editingMsg) cancelEdit(); }
   if (e.ctrlKey && e.key === 'k') { e.preventDefault(); openSearch(); }
-  if (e.ctrlKey && e.key === 'l') { e.preventDefault(); $('msgs').innerHTML = ''; snack(t('cleared')); }
+  if (e.ctrlKey && e.key === 'l') { e.preventDefault(); revokeBlobURLs(); $('msgs').innerHTML = ''; snack(t('cleared')); }
 });
 
 ['dragenter', 'dragover'].forEach(ev => document.body.addEventListener(ev, e => { e.preventDefault(); document.body.classList.add('dragging'); }));
 ['dragleave', 'drop'].forEach(ev => document.body.addEventListener(ev, e => { e.preventDefault(); document.body.classList.remove('dragging'); }));
 document.body.addEventListener('drop', e => { if (e.dataTransfer.files.length) sendFiles(e.dataTransfer.files); });
-document.addEventListener('paste', e => { for (const item of (e.clipboardData?.items || [])) { if (item.type.startsWith('image/')) { e.preventDefault(); const f = item.getAsFile(); if (f) sendFiles([new File([f], 'paste-' + Date.now() + '.png', { type: 'image/png' })]); break; } } });
+document.addEventListener('paste', e => {
+  if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
+  for (const item of (e.clipboardData?.items || [])) { if (item.type.startsWith('image/')) { e.preventDefault(); const f = item.getAsFile(); if (f) sendFiles([new File([f], 'paste-' + Date.now() + (f.name?.match(/\..+$/)?.[0] || '.png'), { type: f.type || 'image/png' })]); break; } }
+});
 
 $('userList').addEventListener('contextmenu', e => {
   const li = e.target.closest('li'); if (!li) return;
@@ -549,16 +642,23 @@ $('userList').addEventListener('contextmenu', e => {
 });
 
 document.addEventListener('visibilitychange', () => { hidden = document.hidden; if (!hidden) { unread = 0; updateFab(); document.title = 'X-Relay'; } });
+window.addEventListener('beforeunload', () => { pageAlive = false; });
 document.addEventListener('DOMContentLoaded', init);
 
 // ── Context menu ────────────────────────────────
 function showCtx(e, uid) {
   e.preventDefault();
-  const name = (users.find(u => u.id === uid)?.nickname) || uid;
   const m = $('ctxMenu');
-  m.innerHTML = `<div onclick="sendToId('${uid}')">📁 发送文件</div><div onclick="copyId('${uid}')">📋 复制 ID</div>`;
+  m.innerHTML = '<div data-ctx-uid="' + uid + '" data-ctx-action="sendFile">📁 发送文件</div><div data-ctx-uid="' + uid + '" data-ctx-action="copyId">📋 复制 ID</div>';
   m.style.display = 'block'; m.style.left = Math.min(e.clientX, innerWidth - 170) + 'px'; m.style.top = Math.min(e.clientY, innerHeight - 100) + 'px';
   setTimeout(() => document.addEventListener('click', () => m.style.display = 'none', { once: true }), 0);
 }
 function sendToId(uid) { $('ctxMenu').style.display = 'none'; const u = users.find(x => x.id === uid); if (!u) return; const inp = document.createElement('input'); inp.type = 'file'; inp.multiple = true; inp.onchange = e => { if (e.target.files.length) { pfiles = Array.from(e.target.files); showSendDlg([u]); } }; inp.click(); }
 function copyId(uid) { $('ctxMenu').style.display = 'none'; navigator.clipboard?.writeText(uid).then(() => snack(t('copied'))); }
+$('ctxMenu').addEventListener('click', e => {
+  const item = e.target.closest('[data-ctx-uid]');
+  if (!item) return;
+  const uid = item.dataset.ctxUid;
+  if (item.dataset.ctxAction === 'sendFile') sendToId(uid);
+  else if (item.dataset.ctxAction === 'copyId') copyId(uid);
+});

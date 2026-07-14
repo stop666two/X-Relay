@@ -21,6 +21,7 @@ yarn-error.log*
 *.sln
 *.sw?
 
+AGENTS.md
 x-relay-linux
 x-relay-macos
 x-relay-win.exe

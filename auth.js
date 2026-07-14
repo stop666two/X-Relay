@@ -79,9 +79,13 @@ function verifyAccess(dbRoom, roomId, clientHash) {
     return { ok: false, needPwd: false };
   }
 
-  // 配置文件中的房间 (使用原始 SHA-256 对比)
+  // 配置文件中的房间 (HMAC 对比，与 DB 房间一致)
   if (cfg && cfg.pwd) {
-    if (!clientHash || cfg.pwd !== clientHash) {
+    if (!clientHash || cfg.pwd.length !== 64) {
+      return { ok: false, needPwd: true };
+    }
+    const expectedHash = hmac256(cfg.pwd, roomId);
+    if (expectedHash !== clientHash) {
       return { ok: false, needPwd: true };
     }
     return { ok: true, needPwd: true, turns: cfg.turns || null };

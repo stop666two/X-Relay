@@ -112,6 +112,12 @@ const I18N = {
     cancelTransfer: '取消传输',
     noOnlineUsers: '没有在线用户',
     fileSent: '[文件]',
+    scrollBottom: '回到底部',
+    emoji: '表情',
+    users: '用户',
+    room: '房间',
+    clearMsgs: '清屏',
+    exportChat: '导出聊天',
   },
 
   'en': {
@@ -222,6 +228,12 @@ const I18N = {
     cancelTransfer: 'Cancel Transfer',
     noOnlineUsers: 'No online users',
     fileSent: '[File]',
+    scrollBottom: 'Scroll to bottom',
+    emoji: 'Emoji',
+    users: 'Users',
+    room: 'Room',
+    clearMsgs: 'Clear',
+    exportChat: 'Export Chat',
   }
 };
 
@@ -237,9 +249,10 @@ function t(key, params) {
 }
 
 function setLang(l) {
-  if (I18N[l]) { lang = l; localStorage.setItem('xrelay-lang', l); }
+  if (I18N[l]) { lang = l; try { localStorage.setItem('xrelay-lang', l); } catch (_) {} }
 }
 
 // 恢复保存的语言
-const saved = localStorage.getItem('xrelay-lang');
+let saved;
+try { saved = localStorage.getItem('xrelay-lang'); } catch (_) {}
 if (saved && I18N[saved]) lang = saved;

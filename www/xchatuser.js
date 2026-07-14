@@ -69,6 +69,12 @@ class XChatUser {
 
 
   async createConnection() {
+    // 防竞态：已有活跃连接则跳过
+    if (this.rtcConn) {
+      const s = this.rtcConn.connectionState || this.rtcConn.iceConnectionState;
+      if (s === 'connected' || s === 'completed' || s === 'connecting') return this;
+      this.closeConnection();
+    }
     const peerConnectionConstraints = {
       optional: [
         { googIPv6: false }
@@ -158,6 +164,8 @@ class XChatUser {
     this.chatChannel = null;
     this.connAddressTarget = null;
     this.connAddressMe = null;
+    this.candidateArr = [];
+    this.#cleanupTransfer();
     this.onicecandidate = () => { };
     this.onConnectionStateChange(CONNECTION_STATES.CLOSED);
   }
@@ -171,6 +179,8 @@ class XChatUser {
     }
 
     if (this.rtcConn) {
+      const s = this.rtcConn.connectionState || this.rtcConn.iceConnectionState;
+      if (s === 'connected' || s === 'completed' || s === 'connecting') return this;
       this.closeConnection();
     }
 
@@ -328,6 +338,7 @@ class XChatUser {
             }
           }
         } else if (this.receivedChunks && this.#chunkInfoQueue.length) {
+          if (this.#isTransferCancelled) { this.#cleanupTransfer(); return; }
           // 重置超时计时器
           this.#setTransferTimeout();
           
@@ -437,7 +448,7 @@ class XChatUser {
       };
 
       const processNextChunk = async () => {
-        if (this.#isTransferCancelled) return;
+        if (this.#isTransferCancelled) { reject(new Error('Transfer cancelled')); return; }
         if (currentChunk >= this.#totalChunks) {
           if (onProgress) onProgress(totalSent, file.size);
           resolve();
@@ -536,33 +547,10 @@ class XChatUser {
     }
   }
 
-  // 添加取消传输方法
   cancelTransfer() {
     this.#isTransferCancelled = true;
-    if (this.chatChannel) {
-      // 关闭并重新创建数据通道，确保传输被中断
+    if (this.chatChannel && this.chatChannel.readyState === 'open') {
       this.chatChannel.close();
-      this.createDataChannel();
-    }
-  }
-
-  // 创建新的数据通道
-  createDataChannel() {
-    if (this.rtcConn) {
-      this.chatChannel = this.rtcConn.createDataChannel('chat', connOption);
-      this.dataChannel_initEvent();
-    }
-  }
-
-  // 添加重连方法
-  async reconnect() {
-    console.log('Attempting to reconnect...');
-    if (this.connAddressTarget) {
-      try {
-        await this.connectTarget(this.connAddressTarget.sdp);
-      } catch (error) {
-        console.error('Reconnection failed:', error);
-      }
     }
   }
 
@@ -667,7 +655,7 @@ class XChatUser {
     await this.checkBufferedAmount();
     await this.chatChannelSendBuffer(buffer);
   }
-  async chatChannelSendBuffer(buffer) {
-    await this.chatChannel.send(buffer);
+  chatChannelSendBuffer(buffer) {
+    this.chatChannel.send(buffer);
   }
 }

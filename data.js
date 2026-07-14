@@ -15,19 +15,20 @@ function getCookieValue(socket) {
   try {
     const cookie = socket.request?.headers?.cookie;
     if (!cookie) return null;
-    const match = cookie.match(/nickname=([^;]+)/);
+    const match = cookie.match(/(?:^|;\s*)nickname=([^;]+)/);
     return match ? decodeURIComponent(match[1]) : null;
   } catch (e) { return null; }
 }
 
 function internalNet(ip) {
   if (ip.startsWith('10.')) return true;
-  if (ip.startsWith('172.')) { const s = parseInt(ip.split('.')[1]); if (s >= 16 && s <= 31) return true; }
+  if (ip.startsWith('172.')) { const s = parseInt(ip.split('.')[1], 10); if (s >= 16 && s <= 31) return true; }
   if (ip.startsWith('192.168.')) return true;
   if (ip.startsWith('127.')) return true;
   if (ip === '::1') return true;
-  if (ip.startsWith('fc') || ip.startsWith('fd')) return true;
+  if (/^f[cd][0-9a-f]{2}:/.test(ip)) return true; // IPv6 unique local (fc00::/7)
   if (ip.startsWith('fe80:')) return true;
+  if (ip.startsWith('169.254.')) return true;
   return false;
 }
 
@@ -126,7 +127,7 @@ function deleteRoom(roomKey, deletionPassword) {
   const result = db.deleteRoom(roomKey, deletionPassword);
   if (result) {
     if (sockets[roomKey]) {
-      sockets[roomKey].forEach(u => { try { u.socket.close(); } catch (_) {} });
+      [...sockets[roomKey]].forEach(u => { try { u.socket.close(); } catch (_) {} });
       delete sockets[roomKey];
     }
   }
@@ -187,5 +188,6 @@ function getRoomList(pwdConfig = []) {
 module.exports = {
   registerUser, unregisterUser, getUserList, getUser, updateNickname, updateDevice,
   addMessage, getMessages, editMessage, deleteMessage,
-  getRoomList, createRoom, getRoomInfo, deleteRoom, clearMessages
+  getRoomList, createRoom, getRoomInfo, deleteRoom, clearMessages,
+  internalNet
 };

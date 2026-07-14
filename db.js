@@ -172,17 +172,22 @@ function listVisibleRooms() {
   return listRoomsStmt.all();
 }
 
+const deleteRoomTx = db.transaction((roomKey, deletionPassword) => {
+  deleteRoomMsgsStmt.run(roomKey);
+  deleteRoomStmt.run(roomKey, deletionPassword);
+});
+
 function deleteRoom(roomKey, deletionPassword) {
   const room = getRoomStmt.get(roomKey);
   if (!room) return false;
   if (room.deletion_password !== deletionPassword) return false;
-  deleteRoomMsgsStmt.run(roomKey);
-  deleteRoomStmt.run(roomKey, deletionPassword);
+  deleteRoomTx(roomKey, deletionPassword);
   return true;
 }
 
 function clearMessages(roomKey) {
   const result = clearMsgsStmt.run(roomKey);
+  try { db.pragma('wal_checkpoint(PASSIVE)'); } catch (_) {}
   return result.changes;
 }
 
@@ -211,14 +216,12 @@ function close() {
   try { db.pragma('wal_checkpoint(TRUNCATE)'); db.close(); } catch (_) {}
 }
 
-// 优雅退出
+// 优雅退出 (SIGINT/SIGTERM 由 index.js 统一处理)
 process.on('exit', () => {
   if (_closed) return;
   _closed = true;
   try { db.pragma('wal_checkpoint(TRUNCATE)'); db.close(); } catch (_) {}
 });
-process.on('SIGINT', () => { close(); process.exit(); });
-process.on('SIGTERM', () => { close(); process.exit(); });
 
 module.exports = {
   addMessage,
