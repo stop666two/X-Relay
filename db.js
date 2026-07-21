@@ -120,6 +120,13 @@ function deleteMessage(roomKey, msgId, uid) {
   return result.changes > 0;
 }
 
+function getAllMessages(roomKey) {
+  const rows = exportStmt.all(roomKey);
+  return rows.map(r => ({
+    uid: r.uid, msgId: r.id, text: r.text, nickname: r.nickname, ts: r.ts
+  }));
+}
+
 // ── 房间活跃度（大厅用） ──
 const lastActivityStmt = db.prepare(
   'SELECT MAX(ts) as lastTs FROM messages WHERE room_key = ? AND deleted = 0'
@@ -157,6 +164,9 @@ const deleteRoomMsgsStmt = db.prepare(
 );
 const clearMsgsStmt = db.prepare(
   'UPDATE messages SET deleted = 1 WHERE room_key = ?'
+);
+const exportStmt = db.prepare(
+  'SELECT id, uid, text, nickname, ts FROM messages WHERE room_key = ? AND deleted = 0 ORDER BY ts ASC'
 );
 
 function createRoom(roomKey, name, password, deletionPassword, visible, createdBy) {
@@ -205,7 +215,7 @@ function getNickname(roomKey, ip) {
 }
 
 function saveNickname(roomKey, ip, nickname) {
-  saveNickStmt.run(roomKey, ip, nickname, Date.now());
+  try { saveNickStmt.run(roomKey, ip, nickname, Date.now()); } catch (e) { console.error('[db] saveNickname error:', e.message); }
 }
 
 // ── 关闭 ──
@@ -226,8 +236,10 @@ process.on('exit', () => {
 module.exports = {
   addMessage,
   getMessages,
+  getAllMessages,
   editMessage,
   deleteMessage,
+  deleteRoomTx,
   getLastActivity,
   batchGetLastActivity,
   createRoom,

@@ -4,6 +4,7 @@
 // ═══════════════════════════════════════════
 
 const crypto = require('crypto');
+const fs = require('fs');
 const path = require('path');
 
 // ── 哈希工具 ──────────────────────────────────
@@ -43,6 +44,23 @@ function loadConfig() {
 
 loadConfig();
 
+// 热重载 room_pwd.json
+let _watchTimer;
+try {
+  const exePath = process.pkg ? path.dirname(process.execPath) : __dirname;
+  const configPath = path.join(exePath, 'room_pwd.json');
+  fs.watch(configPath, (event) => {
+    if (event !== 'change') return;
+    clearTimeout(_watchTimer);
+    _watchTimer = setTimeout(() => {
+      const count = loadConfig();
+      console.log(`[auth] 配置房间热重载完成，已加载 ${count} 个`);
+    }, 300);
+  });
+} catch (e) {
+  if (e.code !== 'ENOENT') console.error('[auth] 热重载初始化失败:', e.message);
+}
+
 // ── 房间创建 ─────────────────────────────────
 
 function createRoomKey(name) {
@@ -79,13 +97,12 @@ function verifyAccess(dbRoom, roomId, clientHash) {
     return { ok: false, needPwd: false };
   }
 
-  // 配置文件中的房间 (HMAC 对比，与 DB 房间一致)
+  // 配置文件中的房间 (直接比较 pwd === clientHash，与 DB 房间 HMAC 算法一致)
   if (cfg && cfg.pwd) {
     if (!clientHash || cfg.pwd.length !== 64) {
       return { ok: false, needPwd: true };
     }
-    const expectedHash = hmac256(cfg.pwd, roomId);
-    if (expectedHash !== clientHash) {
+    if (cfg.pwd !== clientHash) {
       return { ok: false, needPwd: true };
     }
     return { ok: true, needPwd: true, turns: cfg.turns || null };

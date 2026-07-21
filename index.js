@@ -59,9 +59,12 @@ function serveStatic(req, res, filePath) {
 
 function sanitizePath(urlPath) {
   urlPath = path.normalize(urlPath).replace(/^[\/\\]+/, '');
+  if (!urlPath) return 'lobby.html';
+  try { urlPath = decodeURIComponent(urlPath); } catch (_) {}
+  urlPath = path.normalize(urlPath);
   if (/\.\.(\/|\\)|(\/|\\)\.\.|^\.\./.test(urlPath)) return null;
   if (/^\.|\.db$/i.test(urlPath) || /room_pwd|package\.json|\.env|\.git|node_modules|\.pem|\.key|\.crt/i.test(urlPath)) return null;
-  return urlPath || 'lobby.html';
+  return urlPath;
 }
 
 // ── API rate limiter ────────────────────────────
@@ -134,6 +137,28 @@ const server = http.createServer(async (req, res) => {
     return json(res, { cleared: count });
   }
 
+  // GET /api/rooms/:key/export
+  if (req.method === 'GET' && url.match(/^\/api\/rooms\/[^/]+\/export$/)) {
+    let key;
+    try { key = decodeURIComponent(url.split('/api/rooms/')[1].split('/export')[0]); } catch (_) { return json(res, { error: '无效房间' }, 400); }
+    const room = service.getRoomInfo(key);
+    if (!room) return json(res, { error: '房间不存在' }, 404);
+    const messages = service.getAllMessages(key);
+    const lines = messages.map(m => `[${new Date(m.ts).toLocaleString()}] ${m.nickname || '匿名'}: ${m.text}`);
+    res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Content-Disposition': `attachment; filename="xrelay-${key}.txt"` });
+    return res.end(lines.join('\n'));
+  }
+
+  // GET /api/stats
+  if (req.method === 'GET' && url === '/api/stats') {
+    return json(res, {
+      uptime: process.uptime(),
+      wsConnections: wss.clients.size,
+      sendOk: sendStats.ok,
+      sendFail: sendStats.fail
+    });
+  }
+
   // Static files
   let urlPath;
   try { urlPath = sanitizePath(decodeURIComponent(url)); } catch (_) { res.writeHead(400); return res.end('Bad Request'); }
@@ -146,36 +171,51 @@ const server = http.createServer(async (req, res) => {
 server.listen(PORT, () => log(`X-Relay 已启动 → http://localhost:${PORT}`));
 server.on('error', e => { errLog('服务器启动失败:', e.message); process.exit(1); });
 
-process.on('SIGINT', () => { log('正在关闭服务器...'); clearInterval(heartbeat); wss.close(() => server.close(() => process.exit(0))); setTimeout(() => process.exit(0), 3000).unref(); });
-process.on('SIGTERM', () => { log('正在关闭服务器...'); clearInterval(heartbeat); wss.close(() => server.close(() => process.exit(0))); setTimeout(() => process.exit(0), 3000).unref(); });
+let shuttingDown = false;
+function shutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  log('正在关闭服务器...');
+  clearInterval(heartbeat);
+  wss.close(() => server.close(() => process.exit(0)));
+  setTimeout(() => process.exit(0), 3000).unref();
+}
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);
 
 // ── WebSocket ───────────────────────────────────
 const wss = new WebSocket.Server({ server });
+wss.setMaxListeners(64);
 
 const heartbeat = setInterval(() => {
   wss.clients.forEach(ws => { if (ws.isAlive === false) return ws.terminate(); ws.isAlive = false; try { ws.ping(); } catch (_) { ws.terminate(); } });
 }, 30000);
 wss.on('close', () => clearInterval(heartbeat));
 
-const S = { REG: '1001', ROOM_INFO: '1002', JOINED: '1003', CANDIDATE: '1004', CONNECTION: '1005', CONNECTED: '1006', NICKNAME: '1007', DEVICE: '1008', TYPING: '1009', CHAT_MSG: '1010', CHAT_HISTORY: '1011', CHAT_EDIT: '1012', CHAT_DELETE: '1013', CHAT_CLEAR: '1014' };
+const S = { REG: '1001', ROOM_INFO: '1002', JOINED: '1003', CANDIDATE: '1004', CONNECTION: '1005', CONNECTED: '1006', NICKNAME: '1007', DEVICE: '1008', TYPING: '1009', CHAT_MSG: '1010', CHAT_HISTORY: '1011', CHAT_EDIT: '1012', CHAT_DELETE: '1013', CHAT_CLEAR: '1014', CHAT_MSG_ACK: '1015' };
 const R = { CANDIDATE: '9001', CONNECTION: '9002', CONNECTED: '9003', NICKNAME: '9004', DEVICE: '9005', TYPING: '9006', CHAT_MSG: '9007', CHAT_EDIT: '9010', CHAT_DELETE: '9011', KEEPALIVE: '9999' };
-const send = (ws, type, data) => { try { ws.send(JSON.stringify({ type, data })); } catch (e) { errLog('send error:', e.message); } };
+const sendStats = { ok: 0, fail: 0 };
+const send = (ws, type, data) => {
+  try { ws.send(JSON.stringify({ type, data })); sendStats.ok++; }
+  catch (e) { sendStats.fail++; errLog(`[send] type=${type}: ${e.message}`); }
+};
 
-// WS rate limiter (按 IP 限流，uid 每次连接都不同)
+// WS rate limiter (按 ip + 客户端指纹 联合 key)
 const wsRate = new Map();
-function checkWsRate(uid, ip) {
-  const now = Date.now(), e = wsRate.get(ip) || { count: 0, reset: now + 1000 };
+function checkWsRate(uid, ip, fp) {
+  const key = ip + '|' + (fp || '');
+  const now = Date.now(), e = wsRate.get(key) || { count: 0, reset: now + 1000 };
   if (now > e.reset) { e.count = 0; e.reset = now + 1000; }
-  wsRate.set(ip, e);
+  wsRate.set(key, e);
   return ++e.count <= 10;
 }
 const MAX_WS_CONNECTIONS = 200;
 setInterval(() => { const now = Date.now(); for (const [k, v] of wsRate) if (now > v.reset + 60000) wsRate.delete(k); }, 60000);
 
-const broadcast = (ip, roomId, type, data) => service.getUserList(ip, roomId).forEach(u => send(u.socket, type, data));
+const broadcast = (ip, roomId, type, data, excludeUid) => service.getUserList(ip, roomId).filter(u => u.id !== excludeUid).forEach(u => send(u.socket, type, data));
 const userListPayload = (ip, roomId) => service.getUserList(ip, roomId).map(x => ({ id: x.id, nickname: x.nickname, device: x.device || '' }));
 
-function setupSocketEvents(socket, uid, ip, roomId) {
+function setupSocketEvents(socket, uid, ip, roomId, fp) {
   socket.on('message', raw => {
     const str = raw.toString();
     if (!str || Buffer.byteLength(str, 'utf8') > 65536) return;
@@ -186,23 +226,24 @@ function setupSocketEvents(socket, uid, ip, roomId) {
     if (type === R.KEEPALIVE) return;
 
     if (type === R.CHAT_MSG) {
-      if (!checkWsRate(uid, ip) || !data || typeof data.text !== 'string' || !data.text.trim()) return;
+      if (!checkWsRate(uid, ip, fp) || !data || typeof data.text !== 'string' || !data.text.trim()) return;
       const saved = service.addMessage(ip, roomId, uid, data.text);
-      broadcast(ip, roomId, S.CHAT_MSG, { uid, text: data.text, msgId: saved.msgId, nickname: saved.nickname, ts: saved.ts, reply: data.reply || null });
+      broadcast(ip, roomId, S.CHAT_MSG, { uid, text: data.text, msgId: saved.msgId, nickname: saved.nickname, ts: saved.ts, reply: data.reply || null }, uid);
+      send(socket, S.CHAT_MSG_ACK, { msgId: saved.msgId });
       return;
     }
 
     if (type === R.CHAT_EDIT) {
       if (!msg.uid || !data || !data.msgId || typeof data.text !== 'string' || !data.text.trim()) return;
       if (service.editMessage(ip, roomId, data.msgId, msg.uid, data.text))
-        broadcast(ip, roomId, S.CHAT_EDIT, { msgId: data.msgId, text: data.text });
+        broadcast(ip, roomId, S.CHAT_EDIT, { msgId: data.msgId, text: data.text }, msg.uid);
       return;
     }
 
     if (type === R.CHAT_DELETE) {
       if (!msg.uid || !data || !data.msgId) return;
       if (service.deleteMessage(ip, roomId, data.msgId, msg.uid))
-        broadcast(ip, roomId, S.CHAT_DELETE, { msgId: data.msgId });
+        broadcast(ip, roomId, S.CHAT_DELETE, { msgId: data.msgId }, msg.uid);
       return;
     }
 
@@ -225,7 +266,7 @@ function setupSocketEvents(socket, uid, ip, roomId) {
         broadcast(ip, roomId, S.DEVICE, { id: suid, device: data.device });
     }
     else if (type === R.TYPING) {
-      broadcast(ip, roomId, S.TYPING, { id: suid, typing: data.typing });
+      broadcast(ip, roomId, S.TYPING, { id: suid, typing: data.typing }, suid);
     }
   });
 
@@ -248,6 +289,7 @@ wss.on('connection', (socket, request) => {
   const segs = decodeURIComponent(request.url).replace(/^\//, '').split('/');
   let roomId = (segs.length > 1 && segs[1] && segs[1].length <= 72) ? segs[1].trim() : null;
   const clientHash = (segs.length > 2 && segs[2] && segs[2].length <= 128) ? segs[2].trim() : null;
+  const fp = (segs.length > 3 && segs[3] && segs[3].length <= 64) ? segs[3].trim() : 'unknown';
   if (roomId === 'ws' || roomId === '') roomId = null;
   log(`WS连接 roomId=${roomId} hasPwd=${!!clientHash}`);
 
@@ -272,14 +314,15 @@ wss.on('connection', (socket, request) => {
     // 内网公共频道
     const roomKey = 'internal';
     const uid = service.registerUser(ip, roomKey, socket);
-      send(socket, S.REG, { id: uid, roomId: roomKey, roomName: '', needPwd: false });
+    if (!uid) { try { socket.close(); } catch (_) {} return; }
+    send(socket, S.REG, { id: uid, roomId: roomKey, roomName: '', needPwd: false });
     log(`${uid}@${ip} → ${roomKey} (public)`);
     const info = userListPayload(ip, roomKey);
     broadcast(ip, roomKey, S.ROOM_INFO, info);
     send(socket, S.JOINED, { id: uid });
     const history = service.getMessages(ip, roomKey, 100);
     if (history.length) send(socket, S.CHAT_HISTORY, history);
-    setupSocketEvents(socket, uid, ip, roomKey);
+    setupSocketEvents(socket, uid, ip, roomKey, fp);
     return;
   }
 
@@ -291,6 +334,7 @@ wss.on('connection', (socket, request) => {
 
   // ── 成功路径：最后注册用户 ──
   const uid = service.registerUser(ip, effectiveRoom, socket);
+  if (!uid) { try { socket.close(); } catch (_) {} return; }
   const roomName = service.getRoomInfo(roomId)?.name || roomId;
   send(socket, S.REG, { id: uid, roomId, roomName, turns: access.turns, needPwd: access.needPwd });
   log(`${uid}@${ip} → ${roomId}`);
@@ -302,5 +346,5 @@ wss.on('connection', (socket, request) => {
   const history = service.getMessages(ip, roomId, 100);
   if (history.length) send(socket, S.CHAT_HISTORY, history);
 
-  setupSocketEvents(socket, uid, ip, roomId);
+  setupSocketEvents(socket, uid, ip, roomId, fp);
 });

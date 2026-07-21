@@ -118,12 +118,12 @@ function maybeDateSep(ts) {
   if (label !== _lastDate) { _lastDate = label; const d = document.createElement('div'); d.className = 'date-sep'; d.textContent = label; $('msgs').appendChild(d); }
 }
 
-function addMsg(uid, text, ts, msgId, nobroadcast, reply) {
+function addMsg(uid, text, ts, msgId, nobroadcast, reply, senderNickname) {
   if (!text) return;
   if (!msgId) msgId = ++window._msgId;
   if (ts == null) ts = Date.now();
   maybeDateSep(ts);
-  const u = users.find(x => x.id === uid), name = uid === 'system' ? (lang === 'zh-CN' ? '系统' : 'System') : (u?.nickname || uid),
+  const u = users.find(x => x.id === uid), name = uid === 'system' ? (lang === 'zh-CN' ? '系统' : 'System') : (u ? (u.nickname || uid) : (senderNickname || uid)),
         sys = uid === 'system', mine = uid === me.id && !sys;
   const el = document.createElement('div'); el.className = 'msg' + (mine ? ' mine' : '');
   el.dataset.mid = msgId; el.dataset.uid = uid; el.dataset.text = text; el.dataset.ts = ts;
@@ -252,6 +252,20 @@ function refreshUsers(data) {
   renderUsers();
 }
 
+// ── 客户端指纹（用于限流联合 key）─────────────
+function getFingerprint() {
+  let fp;
+  try { fp = localStorage.getItem('xrelay-fp'); } catch (_) {}
+  if (!fp) {
+    const parts = [navigator.userAgent, screen.width + 'x' + screen.height, new Date().getTimezoneOffset(), navigator.language, navigator.platform || ''];
+    let h = 0; const s = parts.join('|||');
+    for (let i = 0; i < s.length; i++) { h = ((h << 5) - h) + s.charCodeAt(i); h |= 0; }
+    fp = 'fp-' + Math.abs(h).toString(36);
+    try { localStorage.setItem('xrelay-fp', fp); } catch (_) {}
+  }
+  return fp;
+}
+
 // ── WebSocket ───────────────────────────────────
 function connect() {
   if (ws) { ws.onclose = null; ws.onerror = null; try { ws.close(); } catch (_) {} }
@@ -260,10 +274,11 @@ function connect() {
   const host = location.hostname + (location.port ? ':' + location.port : '');
   let room = location.pathname.replace(/^\//, '').split('/')[0];
   if (room === 'chat') room = '';
+  const fp = getFingerprint();
   $('roomMeta').textContent = t('connecting');
-  const url = `${proto}://${host}/ws/${room}${pwd ? '/' + pwd.substring(0,8) + '...' : ''}`;
+  const url = `${proto}://${host}/ws/${room}/${pwd ? pwd : ''}/${fp}`;
   console.log('[ws] connecting to:', url, 'hasPwd:', !!pwd);
-  ws = new WebSocket(`${proto}://${host}/ws/${room}${pwd ? '/' + pwd : ''}`);
+  ws = new WebSocket(`${proto}://${host}/ws/${room}/${pwd ? pwd : ''}/${fp}`);
   const connTimeout = setTimeout(() => { connecting = false; if (ws) { ws.onclose = null; ws.close(); } $('roomMeta').textContent = t('reconnecting'); setTimeout(() => { if (pageAlive) connect(); }, 3000); }, 10000);
   ws.onopen = () => { clearTimeout(connTimeout); connecting = false; rcnt = 0; $('roomMeta').textContent = t('connected'); nickPending = nick; };
   ws.onmessage = async e => {
@@ -280,11 +295,12 @@ function connect() {
     if (type === '1007') { const u = users.find(x => x.id === data.id); if (u) { u.nickname = data.nickname; renderUsers(); } return; }
     if (type === '1008') { const u = users.find(x => x.id === data.id); if (u) { u.device = data.device; renderUsers(); } return; }
     if (type === '1009') { showTyping(data.id, data.typing); return; }
-    if (type === '1010') { data.text = await decrypt(data.text); addMsg(data.uid, data.text, data.ts, data.msgId, false, data.reply); return; }
-    if (type === '1011') { for (const m of data) { m.text = await decrypt(m.text); addMsg(m.uid, m.text, m.ts, m.msgId, true, m.reply); } return; }
+    if (type === '1010') { data.text = await decrypt(data.text); addMsg(data.uid, data.text, data.ts, data.msgId, false, data.reply, data.nickname); return; }
+    if (type === '1011') { for (const m of data) { m.text = await decrypt(m.text); addMsg(m.uid, m.text, m.ts, m.msgId, true, m.reply, m.nickname); } return; }
     if (type === '1012') { const el = $('msgs').querySelector(`[data-mid="${data.msgId}"]`); if (el) { el.querySelector('.msg-text').innerHTML = md2html(await decrypt(data.text)); el.dataset.text = await decrypt(data.text); } return; }
     if (type === '1013') { const el = $('msgs').querySelector(`[data-mid="${data.msgId}"]`); if (el) el.querySelector('.msg-text').innerHTML = '<span class="msg-deleted">'+t('messageDeleted')+'</span>'; return; }
     if (type === '1014') { revokeBlobURLs(); $('msgs').innerHTML = ''; _lastDate = ''; snack(t('chatCleared')); return; }
+    if (type === '1015') { const els = $('msgs').querySelectorAll('.msg.mine[data-mid^="-"]'); if (els.length) els[els.length - 1].dataset.mid = data.msgId; return; }
   };
    ws.onclose = () => { if (connecting || !pageAlive) return; $('roomMeta').textContent = t('reconnecting'); setTimeout(() => { if (pageAlive) connect(); }, Math.min(1000 * Math.pow(2, rcnt), 30000)); rcnt++; };
   ws.onerror = () => { try { ws.close(); } catch (_) {} };
@@ -362,11 +378,18 @@ function emojiReplace(t) { return t.replace(/(^|[\s,;.!?])(:\+1:|:-1:|:ok:|:fire
 
 // ── Send message ────────────────────────────────
 async function sendMsg() {
-  let txt = $('msgInput').value.trim(); if (!txt) return;
+  let txt = $('msgInput').value.trim(); if (!txt) { snack(t('emptyMessage')); return; }
   txt = emojiReplace(txt);
   const replyTo = $('replyQuote');
   const replyData = replyTo ? { replyTo: replyTo.dataset.replyTo, replyName: replyTo.dataset.replyName, replyText: replyTo.dataset.replyText } : null;
-  if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ uid: me.id, targetId: me.id, type: '9007', data: { text: await encrypt(txt), reply: replyData } }));
+  if (ws?.readyState === WebSocket.OPEN) {
+    if (!me.id) { console.warn('[sendMsg] me.id not set yet, deferring optimistic render'); }
+    try {
+      console.log('[sendMsg] rendering msg id=%s uid=%s', -window._msgId - 1, me.id);
+      addMsg(me.id, txt, Date.now(), -++window._msgId, true, replyData);
+    } catch (e) { console.error('[sendMsg] addMsg error:', e); }
+    ws.send(JSON.stringify({ uid: me.id, targetId: me.id, type: '9007', data: { text: await encrypt(txt), reply: replyData } }));
+  }
   $('msgInput').value = ''; $('msgInput').style.height = 'auto'; cancelReply();
 }
 $('msgInput').onfocus = function () {
@@ -516,7 +539,7 @@ function init() {
   let theme; try { theme = localStorage.getItem('theme'); } catch (_) {}
   if (theme === 'light') document.body.classList.add('light');
   else if (!theme && matchMedia('(prefers-color-scheme:light)').matches) document.body.classList.add('light');
-  const m = document.cookie.match(/nickname=([^;]+)/); if (m) nick = decodeURIComponent(m[1]);
+  const m = document.cookie.match(/nickname=([^;]+)/); if (m) nick = decodeURIComponent(m[1]); console.log('[init] cookie nick:', m ? m[1] : '(none)', 'decoded nick:', nick, 'all cookies:', document.cookie);
 
   // i18n
   document.documentElement.lang = lang;

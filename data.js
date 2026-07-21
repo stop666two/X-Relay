@@ -10,6 +10,7 @@ const crypto = require('crypto');
 // 在线用户连接池 — socket 是实时网络对象，不可序列化到 SQLite
 // key → [{id, socket, nickname, device}]
 const sockets = {};
+const deletingRooms = new Set();
 
 function getCookieValue(socket) {
   try {
@@ -34,7 +35,9 @@ function internalNet(ip) {
 
 function getKey(ip, roomId) {
   if (roomId) return roomId;
-  return internalNet(ip) ? 'internal' : ip;
+  const fallback = internalNet(ip) ? 'internal' : ip;
+  console.warn('[data] getKey: roomId is null, falling back to "%s" (ip=%s)', fallback, ip);
+  return fallback;
 }
 
 // ── 用户管理 ──
@@ -42,6 +45,7 @@ function getKey(ip, roomId) {
 
 function registerUser(ip, roomId, socket) {
   const key = getKey(ip, roomId);
+  if (deletingRooms.has(key)) { try { socket.close(); } catch (_) {} return null; }
   if (!sockets[key]) sockets[key] = [];
 
   const id = crypto.randomBytes(6).toString('base64url');
@@ -105,6 +109,10 @@ function getMessages(ip, roomId, limit = 100) {
   return db.getMessages(getKey(ip, roomId), limit);
 }
 
+function getAllMessages(roomKey) {
+  return db.getAllMessages(roomKey);
+}
+
 function editMessage(ip, roomId, msgId, uid, text) {
   return db.editMessage(getKey(ip, roomId), msgId, uid, text);
 }
@@ -124,14 +132,17 @@ function getRoomInfo(roomKey) {
 }
 
 function deleteRoom(roomKey, deletionPassword) {
-  const result = db.deleteRoom(roomKey, deletionPassword);
-  if (result) {
-    if (sockets[roomKey]) {
-      [...sockets[roomKey]].forEach(u => { try { u.socket.close(); } catch (_) {} });
-      delete sockets[roomKey];
-    }
+  const room = db.getRoom(roomKey);
+  if (!room) return false;
+  if (room.deletion_password !== deletionPassword) return false;
+  deletingRooms.add(roomKey);
+  if (sockets[roomKey]) {
+    [...sockets[roomKey]].forEach(u => { try { u.socket.close(); } catch (_) {} });
+    delete sockets[roomKey];
   }
-  return result;
+  db.deleteRoomTx(roomKey, deletionPassword);
+  deletingRooms.delete(roomKey);
+  return true;
 }
 
 function clearMessages(roomKey) {
@@ -187,7 +198,7 @@ function getRoomList(pwdConfig = []) {
 
 module.exports = {
   registerUser, unregisterUser, getUserList, getUser, updateNickname, updateDevice,
-  addMessage, getMessages, editMessage, deleteMessage,
+  addMessage, getMessages, getAllMessages, editMessage, deleteMessage,
   getRoomList, createRoom, getRoomInfo, deleteRoom, clearMessages,
   internalNet
 };

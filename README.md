@@ -2,7 +2,7 @@
 
 > 基于 WebRTC 的局域网 P2P 文字/文件传输工具 · Telegram 风格聊天界面
 
-[![Version](https://img.shields.io/badge/version-1.0.2-blue)](./package.json)
+[![Version](https://img.shields.io/badge/version-1.0.3-blue)](./package.json)
 [![GitHub](https://img.shields.io/badge/GitHub-stop666two%2FX--Relay-blue?logo=github)](https://github.com/stop666two/X-Relay)
 [![License](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 
@@ -113,7 +113,7 @@ server {
 | 删除密码 | HMAC-SHA256 加密存储 |
 | 消息 | AES-256-GCM 端到端加密（需 `crypto.subtle`） |
 | API | 20 次/10 秒/IP 限流 |
-| WS 消息 | 10 条/秒/IP 限流（uid 无关） |
+| WS 消息 | 10 条/秒/IP+客户端指纹 联合限流 |
 | WS 连接 | 最大 200 并发连接 |
 | 输入 | 剥离 `<>"'` 特殊字符 |
 | 路径 | 阻止敏感文件/目录遍历 |
@@ -147,6 +147,22 @@ X-Relay/
     ├── xchatuser.js   # WebRTC 数据通道核心
     └── style.css      # Material Design 3 + 明暗主题变量
 ```
+
+## 🐛 已修复的问题 (v1.0.3)
+
+| 问题 | 修复 |
+|------|------|
+| 配置房间密码验证路径与 DB 房间不一致 | `verifyAccess` 改用直接比较，与 `makeRoomPassword` 统一 |
+| `room_pwd.json` 修改需重启 | 添加 `fs.watch` 热重载 |
+| WS 速率限制仅按 IP，NAT 下误伤 | 改用 IP + 客户端指纹联合 key |
+| `deleteRoom` 内存清理与 DB 删除有竞态 | 添加 `deletingRooms` 锁，先封锁再清理 |
+| `sanitizePath` 路径 `/` 返回 403 | 空路径提前返回 `lobby.html` |
+| 多 SIGINT 信号叠加 `close` 监听器 | `shuttingDown` 锁 + `setMaxListeners(64)` |
+| 编辑/删除用本地负数 msgId 找不到服务端记录 | 服务端回传 `CHAT_MSG_ACK(1015)` 真实 msgId |
+| 刷新后消息显示 UID 而非昵称 | `addMsg` 接受 `senderNickname` 参数做兜底 |
+| 昵称/设备变更后发送者本地不更新 | `NICKNAME`/`DEVICE` 广播包含发送者 |
+| 前端发送空白消息无反馈 | 添加 snackbar 提示 |
+| `send` 发送错误被静默吞掉 | 添加 `sendStats` 计数 + 日志 |
 
 ## 🐛 已修复的问题 (v1.0.2)
 
