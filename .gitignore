@@ -29,3 +29,5 @@ x-relay-win.exe
 *.db-shm
 *.db-wal
 *.db-journal
+# Test scratch files
+test/tmp/
