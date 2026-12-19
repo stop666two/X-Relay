@@ -84,3 +84,13 @@ test('package version stays consistent with lockfile', () => {
   assert.equal(lock.version, pkg.version);
   assert.equal(lock.packages[''].version, pkg.version);
 });
+
+test('license file matches package metadata and README', () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+  assert.equal(pkg.license, 'MIT');
+  const license = fs.readFileSync(path.join(ROOT, 'LICENSE'), 'utf8');
+  assert.match(license, /^MIT License\r?\n/);
+  assert.match(license, /Permission is hereby granted, free of charge/);
+  const readme = fs.readFileSync(path.join(ROOT, 'README.md'), 'utf8');
+  assert.match(readme, /\[MIT License\]\(LICENSE\)/);
+});

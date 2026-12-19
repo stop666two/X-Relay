@@ -5,7 +5,7 @@
 - Node.js ≥ 22.5
 - 零构建前端（原生 ES Modules + CSS）
 - 依赖只有 `ws`
-- MIT License
+- [MIT License](LICENSE)
 
 ## 目录
 
@@ -301,4 +301,4 @@ X-Relay/
 
 ## 许可
 
-MIT
+本项目采用 [MIT License](LICENSE) 许可。
